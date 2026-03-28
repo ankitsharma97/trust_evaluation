@@ -1,0 +1,11 @@
+*outputs*
+*.txt
+*.log
+*.csv
+*.json
+# *.md
+*.png
+plots/
+plots/*.png
+tests/
+tests/*.py

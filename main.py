@@ -1,146 +1,293 @@
-"""Main entry point for federated learning with trust evaluation"""
-import numpy as np
-import matplotlib.pyplot as plt
+"""Main entry point for federated learning with trust evaluation."""
+import argparse
 import os
-from sklearn.datasets import load_iris, load_digits
-from sklearn.metrics import accuracy_score
+import matplotlib.pyplot as plt
+from sklearn.datasets import load_digits, load_iris
 
-from utils.config import NUM_CLIENTS, NUM_ROUNDS, DATASET_NAME, RANDOM_STATE, ALPHA, BETA
-from utils.logger import log, log_round, log_table
-from data.split_data import split_data
+from blockchain.chain import Blockchain
+from data.split_data import split_data_with_strategy
+from ml.aggregator import aggregate
+from ml.federated import run_federated_round
 from ml.model import init_model
 from ml.trainer import Client
-from ml.federated import run_federated_round
-from ml.aggregator import weighted_aggregate
 from trust.evaluator import compute_scores
 from trust.reputation import update_reputation
-from blockchain.chain import Blockchain
+from utils.config import (
+    AGGREGATION_METHOD,
+    ALPHA,
+    ASYNC_MODE,
+    ATTACK_CLIENT_IDS,
+    ATTACK_TYPE,
+    BETA,
+    BLOCKCHAIN_SIGNATURE_KEY,
+    CLIP_NORM,
+    CLIENT_FRACTION,
+    DATASET_NAME,
+    DIRICHLET_ALPHA,
+    DP_NOISE_STD,
+    DROPOUT_PROB,
+    ENABLE_AUTH,
+    KRUM_MALICIOUS_COUNT,
+    MAX_STALENESS,
+    NUM_CLIENTS,
+    NUM_ROUNDS,
+    OUTPUT_DIR,
+    POISON_SOURCE_CLASS,
+    POISON_TARGET_CLASS,
+    RANDOM_STATE,
+    REPUTATION_DECAY,
+    REPUTATION_FLOOR,
+    SCALE_FACTOR,
+    SERVER_AUTH_TOKEN,
+    SPLIT_STRATEGY,
+    STRAGGLER_PROB,
+    TRIM_RATIO,
+)
+from utils.logger import log, log_round, log_table
+from utils.tracker import ExperimentTracker
+
+
+def parse_int_list(text):
+    """Parse comma-separated integer list."""
+    if text is None or text == '':
+        return []
+    return [int(part.strip()) for part in text.split(',') if part.strip()]
+
+
+def parse_args():
+    """Parse CLI arguments for experiment overrides."""
+    parser = argparse.ArgumentParser(
+        description='Federated Learning with Trust, Security, and Blockchain Reputation'
+    )
+    parser.add_argument('--clients', type=int, default=NUM_CLIENTS)
+    parser.add_argument('--rounds', type=int, default=NUM_ROUNDS)
+    parser.add_argument('--dataset', choices=['iris', 'digits'], default=DATASET_NAME)
+    parser.add_argument('--seed', type=int, default=RANDOM_STATE)
+
+    parser.add_argument('--alpha', type=float, default=ALPHA)
+    parser.add_argument('--beta', type=float, default=BETA)
+    parser.add_argument('--reputation-floor', type=float, default=REPUTATION_FLOOR)
+    parser.add_argument('--reputation-decay', type=float, default=REPUTATION_DECAY)
+
+    parser.add_argument('--split', choices=['iid', 'class_skew', 'dirichlet'], default=SPLIT_STRATEGY)
+    parser.add_argument('--dirichlet-alpha', type=float, default=DIRICHLET_ALPHA)
+
+    parser.add_argument(
+        '--aggregation',
+        choices=['reputation', 'uniform', 'median', 'trimmed_mean', 'clipping', 'krum'],
+        default=AGGREGATION_METHOD,
+    )
+    parser.add_argument('--trim-ratio', type=float, default=TRIM_RATIO)
+    parser.add_argument('--clip-norm', type=float, default=CLIP_NORM)
+    parser.add_argument('--krum-malicious-count', type=int, default=KRUM_MALICIOUS_COUNT)
+
+    parser.add_argument('--client-fraction', type=float, default=CLIENT_FRACTION)
+    parser.add_argument('--async-mode', action='store_true', default=ASYNC_MODE)
+    parser.add_argument('--straggler-prob', type=float, default=STRAGGLER_PROB)
+    parser.add_argument('--max-staleness', type=int, default=MAX_STALENESS)
+    parser.add_argument('--dropout-prob', type=float, default=DROPOUT_PROB)
+
+    parser.add_argument('--attack-type', choices=['none', 'label_flip', 'scaled_poison', 'targeted_poison'], default=ATTACK_TYPE)
+    parser.add_argument('--attack-client-ids', type=str, default=','.join(str(i) for i in ATTACK_CLIENT_IDS))
+    parser.add_argument('--scale-factor', type=float, default=SCALE_FACTOR)
+    parser.add_argument('--poison-source-class', type=int, default=POISON_SOURCE_CLASS)
+    parser.add_argument('--poison-target-class', type=int, default=POISON_TARGET_CLASS)
+
+    parser.add_argument('--dp-noise-std', type=float, default=DP_NOISE_STD)
+    parser.add_argument('--enable-auth', action='store_true', default=ENABLE_AUTH)
+    parser.add_argument('--server-auth-token', type=str, default=SERVER_AUTH_TOKEN)
+    parser.add_argument('--unauth-client-ids', type=str, default='')
+
+    parser.add_argument('--secure-aggregation', action='store_true', default=False)
+    parser.add_argument('--blockchain-sign-key', type=str, default=BLOCKCHAIN_SIGNATURE_KEY)
+
+    parser.add_argument('--output-dir', default=OUTPUT_DIR)
+    return parser.parse_args()
 
 
 def load_dataset(dataset_name):
-    """Load sklearn dataset"""
+    """Load sklearn dataset."""
     if dataset_name == 'iris':
         dataset = load_iris()
     elif dataset_name == 'digits':
         dataset = load_digits()
     else:
-        raise ValueError(f"Unknown dataset: {dataset_name}")
-    
+        raise ValueError(f'Unknown dataset: {dataset_name}')
     return dataset.data, dataset.target
 
 
 def evaluate_global_model(model, X_test, y_test):
-    """Evaluate global model on test set"""
+    """Evaluate global model on test set."""
     return model.score(X_test, y_test)
 
 
-def main():
-    """Main simulation pipeline"""
-    log("Starting Federated Learning with Trust Evaluation Simulation")
-    log(f"Configuration: {NUM_CLIENTS} clients, {NUM_ROUNDS} rounds, dataset: {DATASET_NAME}")
-    
-    # Load dataset
-    log("Loading dataset...")
-    X, y = load_dataset(DATASET_NAME)
-    log(f"Dataset loaded: {X.shape[0]} samples, {X.shape[1]} features")
-    
-    # Split data among clients
-    log("Splitting data among clients...")
-    client_data = split_data(X, y, NUM_CLIENTS, random_state=RANDOM_STATE)
-    log(f"Data split into {len(client_data)} client datasets")
-    
-    # Create clients
+def build_clients(args, client_data):
+    """Create clients with optional attack/auth/privacy settings."""
+    attack_ids = set(parse_int_list(args.attack_client_ids))
+    unauth_ids = set(parse_int_list(args.unauth_client_ids))
+
     clients = []
     for i, (X_train, y_train, X_test, y_test) in enumerate(client_data):
-        client = Client(X_train, y_train, X_test, y_test, client_id=i)
+        attack_type = args.attack_type if i in attack_ids else 'none'
+        auth_token = (
+            f'invalid-token-{i}' if i in unauth_ids else args.server_auth_token
+        )
+        client = Client(
+            X_train,
+            y_train,
+            X_test,
+            y_test,
+            client_id=i,
+            attack_type=attack_type,
+            scale_factor=args.scale_factor,
+            poison_source_class=args.poison_source_class,
+            poison_target_class=args.poison_target_class,
+            auth_token=auth_token,
+            dp_noise_std=args.dp_noise_std,
+        )
         clients.append(client)
-    
-    # Get test data (use first client's test set)
+    return clients
+
+
+def main():
+    """Main simulation pipeline."""
+    args = parse_args()
+
+    log('Starting Federated Learning with Trust Evaluation Simulation')
+    log(
+        'Configuration: '
+        f'clients={args.clients}, rounds={args.rounds}, dataset={args.dataset}, '
+        f'split={args.split}, aggregation={args.aggregation}, '
+        f'client_fraction={args.client_fraction}, async={args.async_mode}, '
+        f'attack={args.attack_type}, dp_noise={args.dp_noise_std}, auth={args.enable_auth}, '
+        f'secure_agg={args.secure_aggregation}, seed={args.seed}'
+    )
+
+    X, y = load_dataset(args.dataset)
+    client_data = split_data_with_strategy(
+        X,
+        y,
+        args.clients,
+        split_strategy=args.split,
+        random_state=args.seed,
+        dirichlet_alpha=args.dirichlet_alpha,
+    )
+    clients = build_clients(args, client_data)
+
     X_test, y_test = client_data[0][2], client_data[0][3]
-    
-    # Initialize global model
-    log("Initializing global model...")
     global_model = init_model()
-    # Fit once to initialize weights
-    global_model.fit(X_test[:10], y_test[:10])
-    
-    # Initialize reputation (all clients start with equal reputation)
-    reputation = [1.0 / NUM_CLIENTS] * NUM_CLIENTS
-    
-    # Initialize blockchain
-    blockchain = Blockchain()
-    
-    # Storage for plotting
+    global_model.fit(X_test, y_test)
+
+    reputation = [1.0 / args.clients] * args.clients
+    blockchain = Blockchain(signature_key=args.blockchain_sign_key)
+
+    os.makedirs('plots', exist_ok=True)
+    os.makedirs(args.output_dir, exist_ok=True)
+    tracker = ExperimentTracker(args.output_dir)
+
     round_accuracies = []
     round_reputations = []
-    
-    log("\n" + "="*60)
-    log("Starting Federated Learning Rounds")
-    log("="*60)
-    
-    # Federated learning rounds
-    for round_num in range(1, NUM_ROUNDS + 1):
-        log(f"\n--- Round {round_num}/{NUM_ROUNDS} ---")
-        
-        # Run federated round: collect updates from clients
-        client_updates = run_federated_round(clients, global_model)
-        log(f"Collected {len(client_updates)} client updates")
-        
-        # Evaluate trust scores
-        trust_scores = compute_scores(client_updates, global_model, clients, (X_test, y_test))
-        log(f"Trust scores: {[f'{s:.3f}' for s in trust_scores]}")
-        
-        # Update reputation
-        reputation = update_reputation(reputation, trust_scores, alpha=ALPHA, beta=BETA)
-        log(f"Reputation: {[f'{r:.3f}' for r in reputation]}")
-        
-        # Weighted aggregation
-        global_model = weighted_aggregate(global_model, client_updates, reputation)
-        
-        # Evaluate global model
+    trust_history = {i: [] for i in range(args.clients)}
+
+    log('\n' + '=' * 60)
+    log('Starting Federated Learning Rounds')
+    log('=' * 60)
+
+    for round_num in range(1, args.rounds + 1):
+        log(f'\n--- Round {round_num}/{args.rounds} ---')
+
+        client_updates, selected_clients, round_meta = run_federated_round(
+            clients,
+            global_model,
+            client_fraction=args.client_fraction,
+            random_state=args.seed + round_num,
+            round_num=round_num,
+            async_mode=args.async_mode,
+            straggler_prob=args.straggler_prob,
+            max_staleness=args.max_staleness,
+            dropout_prob=args.dropout_prob,
+            require_auth=args.enable_auth,
+            server_auth_token=args.server_auth_token,
+        )
+
+        log(
+            f'Collected {sum(update is not None for update in client_updates)} updates '
+            f'(participants={selected_clients}, dropped={round_meta["dropped_clients"]})'
+        )
+
+        trust_scores, trust_diag = compute_scores(
+            client_updates,
+            global_model,
+            clients,
+            (X_test, y_test),
+            history_scores=trust_history,
+        )
+
+        for idx, score in enumerate(trust_scores):
+            trust_history[idx].append(score)
+
+        reputation = update_reputation(
+            reputation,
+            trust_scores,
+            alpha=args.alpha,
+            beta=args.beta,
+            floor=args.reputation_floor,
+            decay=args.reputation_decay,
+            normalize=True,
+        )
+
+        global_model = aggregate(
+            global_model,
+            client_updates,
+            reputation_scores=reputation,
+            method=args.aggregation,
+            trim_ratio=args.trim_ratio,
+            clip_norm=args.clip_norm,
+            malicious_count=args.krum_malicious_count,
+            secure_aggregation=args.secure_aggregation,
+            secure_seed=args.seed + 1000 + round_num,
+        )
+
         accuracy = evaluate_global_model(global_model, X_test, y_test)
-        log(f"Global model accuracy: {accuracy:.4f}")
-        
-        # Store for plotting
+        log(f'Global model accuracy: {accuracy:.4f}')
+
+        round_record = {
+            'round': round_num,
+            'accuracy': float(accuracy),
+            'trust_scores': trust_scores,
+            'reputation': reputation.copy(),
+            'participants': selected_clients,
+            'dropped': round_meta['dropped_clients'],
+            'staleness': round_meta['staleness'],
+            'authenticated': round_meta['authenticated'],
+            'trust_diagnostics': trust_diag,
+        }
+        tracker.log_round(round_record)
+        blockchain.add_block(round_record)
+
         round_accuracies.append(accuracy)
         round_reputations.append(reputation.copy())
-        
-        # Add block to blockchain
-        block_data = {
-            'round': round_num,
-            'reputation': reputation,
-            'accuracy': accuracy,
-            'trust_scores': trust_scores
-        }
-        blockchain.add_block(block_data)
-        
-        # Print round summary
         log_round(round_num, accuracy, reputation)
-    
-    # Final summary
-    log("\n" + "="*60)
-    log("Simulation Complete")
-    log("="*60)
-    log(f"Final accuracy: {round_accuracies[-1]:.4f}")
-    log(f"Blockchain length: {blockchain.get_chain_length()} blocks")
-    log(f"Blockchain valid: {blockchain.is_valid()}")
-    
-    # Print reputation table
-    log("\nFinal Reputation Table:")
-    headers = ['Client'] + [f'Round {i+1}' for i in range(NUM_ROUNDS)]
+
+    log('\n' + '=' * 60)
+    log('Simulation Complete')
+    log('=' * 60)
+    log(f'Final accuracy: {round_accuracies[-1]:.4f}')
+    log(f'Blockchain length: {blockchain.get_chain_length()} blocks')
+    log(f'Blockchain valid: {blockchain.is_valid()}')
+
+    log('\nFinal Reputation Table:')
+    headers = ['Client'] + [f'Round {i + 1}' for i in range(args.rounds)]
     rows = []
-    for client_id in range(NUM_CLIENTS):
-        row = [f'Client {client_id}'] + [f'{round_reputations[r][client_id]:.3f}' 
-                                         for r in range(NUM_ROUNDS)]
+    for client_id in range(args.clients):
+        row = [f'Client {client_id}'] + [
+            f'{round_reputations[r][client_id]:.3f}' for r in range(args.rounds)
+        ]
         rows.append(row)
     log_table(headers, rows)
-    
-    # Create plots directory
-    os.makedirs('plots', exist_ok=True)
-    
-    # Plot accuracy over rounds
+
     plt.figure(figsize=(10, 6))
-    plt.plot(range(1, NUM_ROUNDS + 1), round_accuracies, marker='o', linewidth=2, markersize=8)
+    plt.plot(range(1, args.rounds + 1), round_accuracies, marker='o', linewidth=2, markersize=8)
     plt.xlabel('Round', fontsize=12)
     plt.ylabel('Accuracy', fontsize=12)
     plt.title('Global Model Accuracy Over Federated Learning Rounds', fontsize=14, fontweight='bold')
@@ -148,14 +295,18 @@ def main():
     plt.ylim([0, 1])
     plt.tight_layout()
     plt.savefig('plots/accuracy.png', dpi=300, bbox_inches='tight')
-    log("\nSaved accuracy plot to plots/accuracy.png")
-    
-    # Plot reputation over rounds
+
     plt.figure(figsize=(12, 6))
-    for client_id in range(NUM_CLIENTS):
-        client_reps = [round_reputations[r][client_id] for r in range(NUM_ROUNDS)]
-        plt.plot(range(1, NUM_ROUNDS + 1), client_reps, 
-                marker='o', linewidth=2, markersize=6, label=f'Client {client_id}')
+    for client_id in range(args.clients):
+        client_reps = [round_reputations[r][client_id] for r in range(args.rounds)]
+        plt.plot(
+            range(1, args.rounds + 1),
+            client_reps,
+            marker='o',
+            linewidth=2,
+            markersize=6,
+            label=f'Client {client_id}',
+        )
     plt.xlabel('Round', fontsize=12)
     plt.ylabel('Reputation Score', fontsize=12)
     plt.title('Client Reputation Scores Over Federated Learning Rounds', fontsize=14, fontweight='bold')
@@ -164,11 +315,58 @@ def main():
     plt.ylim([0, 1])
     plt.tight_layout()
     plt.savefig('plots/reputation.png', dpi=300, bbox_inches='tight')
-    log("Saved reputation plot to plots/reputation.png")
-    
-    log("\n" + "="*60)
-    log("All outputs generated successfully!")
-    log("="*60)
+
+    metrics_csv_path = tracker.export_csv('round_metrics.csv', num_clients=args.clients)
+    blockchain_json_path = os.path.join(args.output_dir, 'blockchain.json')
+    blockchain_sqlite_path = os.path.join(args.output_dir, 'blockchain.db')
+    blockchain.save_to_file(blockchain_json_path)
+    blockchain.save_to_sqlite(blockchain_sqlite_path)
+
+    summary_path = tracker.export_summary(
+        {
+            'dataset': args.dataset,
+            'clients': args.clients,
+            'rounds': args.rounds,
+            'seed': args.seed,
+            'alpha': args.alpha,
+            'beta': args.beta,
+            'reputation_floor': args.reputation_floor,
+            'reputation_decay': args.reputation_decay,
+            'split_strategy': args.split,
+            'dirichlet_alpha': args.dirichlet_alpha,
+            'aggregation_method': args.aggregation,
+            'trim_ratio': args.trim_ratio,
+            'clip_norm': args.clip_norm,
+            'krum_malicious_count': args.krum_malicious_count,
+            'client_fraction': args.client_fraction,
+            'async_mode': args.async_mode,
+            'straggler_prob': args.straggler_prob,
+            'max_staleness': args.max_staleness,
+            'dropout_prob': args.dropout_prob,
+            'attack_type': args.attack_type,
+            'attack_client_ids': parse_int_list(args.attack_client_ids),
+            'dp_noise_std': args.dp_noise_std,
+            'enable_auth': args.enable_auth,
+            'secure_aggregation': args.secure_aggregation,
+            'final_accuracy': round_accuracies[-1],
+            'blockchain_length': blockchain.get_chain_length(),
+            'blockchain_valid': blockchain.is_valid(),
+            'outputs': {
+                'metrics_csv': metrics_csv_path,
+                'blockchain_json': blockchain_json_path,
+                'blockchain_sqlite': blockchain_sqlite_path,
+            },
+        },
+        'summary.json',
+    )
+
+    log(f'Saved round metrics to {metrics_csv_path}')
+    log(f'Saved blockchain ledger to {blockchain_json_path}')
+    log(f'Saved blockchain sqlite to {blockchain_sqlite_path}')
+    log(f'Saved run summary to {summary_path}')
+    log('\n' + '=' * 60)
+    log('All outputs generated successfully!')
+    log('=' * 60)
 
 
 if __name__ == '__main__':
