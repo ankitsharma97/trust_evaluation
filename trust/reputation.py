@@ -29,18 +29,37 @@ def update_reputation(
     uniform = 1.0 / n if n > 0 else 0.0
 
     new_reputation = []
+    diagnostics = []
+    
     for i in range(n):
-        updated = alpha * old_reputation[i] + beta * normalized_scores[i]
+        alpha_term = alpha * old_reputation[i]
+        beta_term = beta * normalized_scores[i]
+        updated = alpha_term + beta_term
         # Decay drifts all reputations slightly toward uniform to avoid lock-in.
+        decay_effect = decay * uniform - decay * updated
         updated = (1.0 - decay) * updated + decay * uniform
         updated = max(floor, min(1.0, float(updated)))
         new_reputation.append(updated)
+        
+        diagnostics.append({
+            'normalized_score': float(normalized_scores[i]),
+            'alpha_term': float(alpha_term),
+            'beta_term': float(beta_term),
+            'decay_effect': float(decay_effect)
+        })
 
     if normalize:
         total = float(np.sum(new_reputation))
         if total > 0:
             new_reputation = [r / total for r in new_reputation]
+            for i in range(n):
+                diagnostics[i]['final_normalized_reputation'] = new_reputation[i]
         else:
             new_reputation = [uniform for _ in range(n)]
+            for i in range(n):
+                diagnostics[i]['final_normalized_reputation'] = uniform
+    else:
+        for i in range(n):
+            diagnostics[i]['final_normalized_reputation'] = new_reputation[i]
 
-    return new_reputation
+    return new_reputation, diagnostics

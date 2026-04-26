@@ -43,7 +43,7 @@ from utils.config import (
     STRAGGLER_PROB,
     TRIM_RATIO,
 )
-from utils.logger import log, log_round, log_table
+from utils.logger import log, log_round, log_table, log_client_diagnostics
 from utils.tracker import ExperimentTracker
 
 
@@ -226,7 +226,7 @@ def main():
         for idx, score in enumerate(trust_scores):
             trust_history[idx].append(score)
 
-        reputation = update_reputation(
+        reputation, rep_diag = update_reputation(
             reputation,
             trust_scores,
             alpha=args.alpha,
@@ -277,6 +277,7 @@ def main():
             'staleness': round_meta['staleness'],
             'authenticated': round_meta['authenticated'],
             'trust_diagnostics': trust_diag,
+            'reputation_diagnostics': rep_diag,
         }
         tracker.log_round(round_record)
         blockchain.add_block(round_record)
@@ -284,6 +285,7 @@ def main():
         round_accuracies.append(accuracy)
         round_reputations.append(reputation.copy())
         log_round(round_num, accuracy, reputation)
+        log_client_diagnostics(round_num, args.clients, trust_diag, rep_diag)
 
     log('\n' + '=' * 60)
     log('Simulation Complete')
@@ -302,35 +304,100 @@ def main():
         rows.append(row)
     log_table(headers, rows)
 
-    plt.figure(figsize=(10, 6))
-    plt.plot(range(1, args.rounds + 1), round_accuracies, marker='o', linewidth=2, markersize=8)
-    plt.xlabel('Round', fontsize=12)
-    plt.ylabel('Accuracy', fontsize=12)
-    plt.title('Global Model Accuracy Over Federated Learning Rounds', fontsize=14, fontweight='bold')
-    plt.grid(True, alpha=0.3)
-    plt.ylim([0, 1])
-    plt.tight_layout()
-    plt.savefig('plots/accuracy.png', dpi=300, bbox_inches='tight')
+    # ── Publication-quality style setup ─────────────────────────────
+    _style = {
+        'font.family': 'serif',
+        'font.size': 11,
+        'axes.titlesize': 14,
+        'axes.labelsize': 12,
+        'legend.fontsize': 10,
+        'xtick.labelsize': 10,
+        'ytick.labelsize': 10,
+        'axes.spines.top': False,
+        'axes.spines.right': False,
+    }
+    plt.rcParams.update(_style)
 
-    plt.figure(figsize=(12, 6))
+    _primary = '#1B9E77'      # teal-green for accuracy curve
+    _fill    = '#1B9E7722'    # translucent fill
+    _client_colors = ['#2166AC', '#4393C3', '#4DAF4A', '#E6AB02', '#D6604D']
+    _client_markers = ['o', 's', 'D', '^', 'v']
+    rounds_x = list(range(1, args.rounds + 1))
+
+    # ── Figure 1: Global Model Accuracy ──────────────────────────
+    fig, ax = plt.subplots(figsize=(10, 5.5))
+    ax.plot(rounds_x, round_accuracies, marker='o', linewidth=2.4,
+            markersize=8, color=_primary, zorder=3,
+            markeredgecolor='white', markeredgewidth=1.2)
+    ax.fill_between(rounds_x, round_accuracies, alpha=0.12, color=_primary)
+
+    # Annotate start and end values
+    ax.annotate(f'{round_accuracies[0]:.2%}',
+                xy=(1, round_accuracies[0]),
+                xytext=(-40, -25), textcoords='offset points',
+                fontsize=10, fontweight='bold', color=_primary,
+                arrowprops=dict(arrowstyle='->', color=_primary, lw=1.2))
+    ax.annotate(f'{round_accuracies[-1]:.2%}',
+                xy=(args.rounds, round_accuracies[-1]),
+                xytext=(10, -25), textcoords='offset points',
+                fontsize=10, fontweight='bold', color=_primary,
+                arrowprops=dict(arrowstyle='->', color=_primary, lw=1.2))
+
+    ax.axhline(y=round_accuracies[-1], color='grey', linestyle=':', alpha=0.45, linewidth=1)
+    ax.set_xlabel('Communication Round')
+    ax.set_ylabel('Global Model Accuracy')
+    ax.set_title('Global Model Accuracy Over Federated Learning Rounds',
+                 fontweight='bold', pad=12)
+    ax.set_ylim([min(round_accuracies) - 0.05, 1.02])
+    ax.set_xticks(rounds_x)
+    ax.grid(True, alpha=0.25, linestyle='--')
+    fig.tight_layout()
+    fig.savefig('plots/accuracy.png', dpi=300, bbox_inches='tight')
+    plt.close(fig)
+
+    # ── Figure 2: Client Reputation Scores ───────────────────────
+    # Prepend the initial uniform reputation (Round 0) so all clients
+    # visibly start at the same point.
+    initial_rep = [0.2] * args.clients
+    rep_rounds_x = list(range(0, args.rounds + 1))  # 0, 1, 2, ..., N
+
+    fig, ax = plt.subplots(figsize=(11, 5.5))
     for client_id in range(args.clients):
-        client_reps = [round_reputations[r][client_id] for r in range(args.rounds)]
-        plt.plot(
-            range(1, args.rounds + 1),
-            client_reps,
-            marker='o',
-            linewidth=2,
-            markersize=6,
-            label=f'Client {client_id}',
+        client_reps = [initial_rep[client_id]] + [
+            round_reputations[r][client_id] for r in range(args.rounds)
+        ]
+        c = _client_colors[client_id % len(_client_colors)]
+        m = _client_markers[client_id % len(_client_markers)]
+        ax.plot(
+            rep_rounds_x, client_reps,
+            marker=m, linewidth=2.2, markersize=7,
+            color=c, markeredgecolor='white', markeredgewidth=1,
+            label=f'Client {client_id}', zorder=3,
         )
-    plt.xlabel('Round', fontsize=12)
-    plt.ylabel('Reputation Score', fontsize=12)
-    plt.title('Client Reputation Scores Over Federated Learning Rounds', fontsize=14, fontweight='bold')
-    plt.legend(loc='best', fontsize=10)
-    plt.grid(True, alpha=0.3)
-    plt.ylim([0, 1])
-    plt.tight_layout()
-    plt.savefig('plots/reputation.png', dpi=300, bbox_inches='tight')
+        # Annotate final reputation value at end of line
+        ax.annotate(f'{client_reps[-1]:.3f}',
+                    xy=(args.rounds, client_reps[-1]),
+                    xytext=(8, 0), textcoords='offset points',
+                    fontsize=9, color=c, fontweight='bold', va='center')
+
+    # Mark the common starting point
+    ax.annotate('Initial: 0.200 (equal)',
+                xy=(0, 0.2), xytext=(1.2, 0.2 + 0.06),
+                textcoords='data', fontsize=9, color='grey', fontstyle='italic',
+                arrowprops=dict(arrowstyle='->', color='grey', lw=1))
+
+    ax.set_xlabel('Communication Round')
+    ax.set_ylabel('Reputation Score (EMA-weighted)')
+    ax.set_title('Client Reputation Scores Over Federated Learning Rounds',
+                 fontweight='bold', pad=12)
+    ax.legend(loc='upper left', framealpha=0.9, edgecolor='#cccccc',
+              fancybox=True, shadow=False, ncol=min(args.clients, 3))
+    ax.set_ylim([0, max(max(r) for r in round_reputations) + 0.08])
+    ax.set_xticks(rep_rounds_x)
+    ax.grid(True, alpha=0.25, linestyle='--')
+    fig.tight_layout()
+    fig.savefig('plots/reputation.png', dpi=300, bbox_inches='tight')
+    plt.close(fig)
 
     metrics_csv_path = tracker.export_csv('round_metrics.csv', num_clients=args.clients)
     blockchain_json_path = os.path.join(args.output_dir, 'blockchain.json')
